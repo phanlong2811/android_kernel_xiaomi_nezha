@@ -41,6 +41,229 @@
 #include <qdf_debugfs.h>
 #include "wmi_filtered_logging.h"
 #include <wmi_hang_event.h>
+#ifdef DRIVER_PASSTHRU_MODE
+#include <linux/completion.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+
+#define WT_CMD_SCHEDULE    0x5042U
+#define WT_CMD_TSF         0x31005U
+#define WT_EVENT_TSF       0x31002U
+#define WT_EVENT_SERVICES  3U
+#define WT_MAX_SCHED_SLOTS 16U
+
+static DEFINE_SPINLOCK(wonder_tsf_lock);
+static DEFINE_MUTEX(wonder_tsf_mutex);
+static DECLARE_COMPLETION(wonder_tsf_comp);
+static bool wonder_tsf_waiting;
+static bool wonder_tsf_done;
+static uint32_t wonder_tsf_vdev;
+static uint32_t wonder_tsf_us;
+static uint64_t wonder_tsf_mono_us;
+static bool wonder_svc_valid;
+static uint32_t wonder_svc_word7;
+
+static inline uint32_t wt_get_le32(const uint8_t *b)
+{
+	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+	       ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static inline void wt_put_le32(uint8_t *b, uint32_t v)
+{
+	b[0] = (uint8_t)(v & 0xff);
+	b[1] = (uint8_t)((v >> 8) & 0xff);
+	b[2] = (uint8_t)((v >> 16) & 0xff);
+	b[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+static void wmi_wonder_observe_services(const uint8_t *data, size_t len)
+{
+	size_t words;
+	uint32_t word7;
+
+	if (len < 28 || wt_get_le32(data) != 0x022f0014U ||
+	    wt_get_le32(data + 4) != 128U)
+		return;
+	if ((len - 28) % 4 != 0 ||
+	    wt_get_le32(data + 24) != (0x00100000U | (uint32_t)(len - 28)))
+		return;
+	words = (len - 28) / 4;
+	if (words < 8)
+		return;
+	word7 = wt_get_le32(data + 28 + 7 * 4);
+	wonder_svc_word7 = word7;
+	wonder_svc_valid = true;
+	pr_info("WONDER_CAPS: WMI word7=%#x svc496(ch_hop)=%d svc506(ra_ampdu)=%d\n",
+		word7, !!(word7 & (1U << 16)), !!(word7 & (1U << 26)));
+}
+
+static bool wmi_wonder_handle_tsf_event(const uint8_t *data, size_t len)
+{
+	unsigned long flags;
+	bool consumed = false;
+
+	if (len != 16 || wt_get_le32(data) != 0x0176000cU)
+		return false;
+
+	spin_lock_irqsave(&wonder_tsf_lock, flags);
+	if (wonder_tsf_waiting && wt_get_le32(data + 4) == wonder_tsf_vdev) {
+		uint32_t tsf_low = wt_get_le32(data + 12);
+
+		wonder_tsf_us = (uint32_t)(((uint64_t)tsf_low * 1024ULL) / 960ULL);
+		wonder_tsf_mono_us = ktime_get_ns() / 1000ULL;
+		wonder_tsf_done = true;
+		wonder_tsf_waiting = false;
+		complete(&wonder_tsf_comp);
+		consumed = true;
+	}
+	spin_unlock_irqrestore(&wonder_tsf_lock, flags);
+	return consumed;
+}
+
+static bool wmi_wonder_is_valid_raw_cmd(uint32_t cmd_id, const void *buf,
+					uint32_t len)
+{
+	const uint8_t *d = (const uint8_t *)buf;
+
+	if (!d)
+		return false;
+	if (cmd_id == WT_CMD_TSF)
+		return len == 12 && wt_get_le32(d) == 0x01750008U;
+	if (cmd_id == WT_CMD_SCHEDULE) {
+		uint32_t count;
+
+		if (len < 44 || (len - 28) % 16 != 0)
+			return false;
+		count = (len - 28) / 16;
+		return count >= 1 && count <= WT_MAX_SCHED_SLOTS &&
+		       wt_get_le32(d) == 0x05700010U &&
+		       wt_get_le32(d + 20) == 0x00100000U &&
+		       wt_get_le32(d + 24) == (0x00120000U | (count * 16U));
+	}
+	return false;
+}
+
+void wmi_wonder_get_fw_caps(bool *svc496, bool *svc506)
+{
+	if (svc496)
+		*svc496 = wonder_svc_valid && !!(wonder_svc_word7 & (1U << 16));
+	if (svc506)
+		*svc506 = wonder_svc_valid && !!(wonder_svc_word7 & (1U << 26));
+}
+
+int wmi_wonder_get_tsf(wmi_unified_t wmi_handle, uint32_t vdev_id,
+		       uint32_t *tsf_us, uint64_t *mono_us)
+{
+	wmi_buf_t buf;
+	uint8_t *p;
+	QDF_STATUS status;
+	unsigned long flags;
+	unsigned long left;
+	int ret = 0;
+
+	if (!wmi_handle || !tsf_us || !mono_us || vdev_id > 255)
+		return -EINVAL;
+
+	mutex_lock(&wonder_tsf_mutex);
+
+	buf = wmi_buf_alloc(wmi_handle, 12);
+	if (!buf) {
+		mutex_unlock(&wonder_tsf_mutex);
+		return -ENOMEM;
+	}
+	p = (uint8_t *)qdf_nbuf_data(buf);
+	wt_put_le32(p, 0x01750008U);
+	wt_put_le32(p + 4, vdev_id);
+	wt_put_le32(p + 8, 0);
+
+	spin_lock_irqsave(&wonder_tsf_lock, flags);
+	wonder_tsf_vdev = vdev_id;
+	wonder_tsf_done = false;
+	wonder_tsf_waiting = true;
+	reinit_completion(&wonder_tsf_comp);
+	spin_unlock_irqrestore(&wonder_tsf_lock, flags);
+
+	status = wmi_unified_cmd_send(wmi_handle, buf, 12, WT_CMD_TSF);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		spin_lock_irqsave(&wonder_tsf_lock, flags);
+		wonder_tsf_waiting = false;
+		spin_unlock_irqrestore(&wonder_tsf_lock, flags);
+		wmi_buf_free(buf);
+		mutex_unlock(&wonder_tsf_mutex);
+		return qdf_status_to_os_return(status);
+	}
+
+	left = wait_for_completion_timeout(&wonder_tsf_comp,
+					   msecs_to_jiffies(250));
+	spin_lock_irqsave(&wonder_tsf_lock, flags);
+	wonder_tsf_waiting = false;
+	if (left && wonder_tsf_done) {
+		*tsf_us = wonder_tsf_us;
+		*mono_us = wonder_tsf_mono_us;
+		ret = 0;
+	} else {
+		ret = -ETIMEDOUT;
+	}
+	spin_unlock_irqrestore(&wonder_tsf_lock, flags);
+
+	mutex_unlock(&wonder_tsf_mutex);
+	return ret;
+}
+
+int wmi_wonder_send_schedule(wmi_unified_t wmi_handle, uint32_t vdev_id,
+			     uint32_t next_idx, uint32_t dwell_tu,
+			     uint32_t switch_tsf, uint32_t count,
+			     const uint32_t *freqs, const uint32_t *bws,
+			     const uint32_t *roles)
+{
+	static const uint32_t widths[5] = { 0, 1, 2, 3, 9 };
+	wmi_buf_t buf;
+	uint8_t *out;
+	uint32_t len, i;
+	QDF_STATUS status;
+
+	if (!wmi_handle || !freqs || !bws || !roles ||
+	    vdev_id > 255 || !count || count > WT_MAX_SCHED_SLOTS ||
+	    next_idx >= count)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		if (bws[i] >= 5 || roles[i] > 1)
+			return -EINVAL;
+	}
+
+	len = 28U + 16U * count;
+	buf = wmi_buf_alloc(wmi_handle, len);
+	if (!buf)
+		return -ENOMEM;
+
+	out = (uint8_t *)qdf_nbuf_data(buf);
+	wt_put_le32(out, 0x05700010U);
+	wt_put_le32(out + 4, vdev_id);
+	wt_put_le32(out + 8, next_idx);
+	wt_put_le32(out + 12, dwell_tu);
+	wt_put_le32(out + 16, switch_tsf);
+	wt_put_le32(out + 20, 0x00100000U);
+	wt_put_le32(out + 24, 0x00120000U | (count * 16U));
+	for (i = 0; i < count; i++) {
+		uint8_t *slot = out + 28U + 16U * i;
+
+		wt_put_le32(slot, 0x0575000cU);
+		wt_put_le32(slot + 4, freqs[i]);
+		wt_put_le32(slot + 8, widths[bws[i]]);
+		wt_put_le32(slot + 12, roles[i]);
+	}
+
+	status = wmi_unified_cmd_send(wmi_handle, buf, len, WT_CMD_SCHEDULE);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		wmi_buf_free(buf);
+		return qdf_status_to_os_return(status);
+	}
+	return 0;
+}
+#endif
 
 #ifdef DP_UMAC_HW_RESET_SUPPORT
 #include <cdp_txrx_ctrl.h>
@@ -2156,8 +2379,14 @@ QDF_STATUS wmi_unified_cmd_send_fl(wmi_unified_t wmi_handle, wmi_buf_t buf,
 	if (wmi_handle->target_type == WMI_TLV_TARGET) {
 		void *buf_ptr = (void *)qdf_nbuf_data(buf);
 
+#ifdef DRIVER_PASSTHRU_MODE
+		if (!wmi_wonder_is_valid_raw_cmd(cmd_id, buf_ptr, len) &&
+		    wmi_handle->ops->wmi_check_command_params(NULL, buf_ptr, len, cmd_id)
+			!= 0) {
+#else
 		if (wmi_handle->ops->wmi_check_command_params(NULL, buf_ptr, len, cmd_id)
 			!= 0) {
+#endif
 			wmi_nofl_err("%s:%d, Invalid WMI Param Buffer for Cmd:%d",
 				     func, line, cmd_id);
 			return QDF_STATUS_E_INVAL;
@@ -2683,7 +2912,26 @@ static void wmi_process_control_rx(struct wmi_unified *wmi_handle,
 	uint32_t idx;
 	enum wmi_rx_exec_ctx exec_ctx;
 
+#ifdef DRIVER_PASSTHRU_MODE
+	if (qdf_nbuf_len(evt_buf) < sizeof(WMI_CMD_HDR)) {
+		wmi_rx_nbuf_free(evt_buf);
+		return;
+	}
+#endif
 	id = WMI_GET_FIELD(qdf_nbuf_data(evt_buf), WMI_CMD_HDR, COMMANDID);
+#ifdef DRIVER_PASSTHRU_MODE
+	if (id == WT_EVENT_SERVICES)
+		wmi_wonder_observe_services(
+			(const uint8_t *)qdf_nbuf_data(evt_buf) + sizeof(WMI_CMD_HDR),
+			qdf_nbuf_len(evt_buf) - sizeof(WMI_CMD_HDR));
+	else if (id == WT_EVENT_TSF &&
+		 wmi_wonder_handle_tsf_event(
+			(const uint8_t *)qdf_nbuf_data(evt_buf) + sizeof(WMI_CMD_HDR),
+			qdf_nbuf_len(evt_buf) - sizeof(WMI_CMD_HDR))) {
+		wmi_rx_nbuf_free(evt_buf);
+		return;
+	}
+#endif
 	idx = wmi_unified_get_event_handler_ix(wmi_handle, id);
 	if (qdf_unlikely(idx == A_ERROR)) {
 		wmi_debug("no handler registered for event id 0x%x", id);

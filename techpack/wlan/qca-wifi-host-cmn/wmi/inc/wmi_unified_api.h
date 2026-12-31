@@ -5563,4 +5563,15 @@ wmi_extract_vdev_chan_hop_status(struct wmi_unified *wmi_handle,
 QDF_STATUS wmi_unified_ocb_get_tsf_timer(struct wmi_unified *wmi_handle,
 					 struct ocb_get_tsf_timer_param *req);
 #endif
+
+#ifdef DRIVER_PASSTHRU_MODE
+int wmi_wonder_get_tsf(wmi_unified_t wmi_handle, uint32_t vdev_id,
+		       uint32_t *tsf_us, uint64_t *mono_us);
+int wmi_wonder_send_schedule(wmi_unified_t wmi_handle, uint32_t vdev_id,
+			     uint32_t next_idx, uint32_t dwell_tu,
+			     uint32_t switch_tsf, uint32_t count,
+			     const uint32_t *freqs, const uint32_t *bws,
+			     const uint32_t *roles);
+void wmi_wonder_get_fw_caps(bool *svc496, bool *svc506);
+#endif
 #endif /* _WMI_UNIFIED_API_H_ */

@@ -229,8 +229,8 @@ struct rx_pkt_tlvs {
 	HAL_RX_MSDU_END(_rx_pkt_tlv).flow_id_toeplitz
 
 #ifdef DRIVER_PASSTHRU_MODE
-#define HAL_RX_TLV_GET_PPDU_START_TS_31_0(_rx_pkt_tlv) \
-	HAL_RX_MSDU_END(_rx_pkt_tlv).ppdu_start_timestamp_31_0
+/* not subscribed, see MSDU_END_WMASK */
+#define HAL_RX_TLV_GET_PPDU_START_TS_31_0(_rx_pkt_tlv) ((void)(_rx_pkt_tlv), 0)
 #endif
 
 #define HAL_RX_TLV_MSDU_LEN_GET(_rx_pkt_tlv)		\

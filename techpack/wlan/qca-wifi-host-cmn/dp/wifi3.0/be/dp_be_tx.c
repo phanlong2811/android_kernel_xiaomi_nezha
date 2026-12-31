@@ -27,6 +27,8 @@
 #include <hal_be_tx.h>
 #include <dp_htt.h>
 #include "dp_internal.h"
+#include "dp_peer.h"
+#include <linux/moduleparam.h>
 #ifdef FEATURE_WDS
 #include "dp_txrx_wds.h"
 #endif
@@ -1765,6 +1767,53 @@ static inline void dp_tx_print_bank_profile_config(struct dp_soc_be *be_soc,
 		be_soc->bank_profiles[bank_id].bank_config.mcast_pkt_ctrl);
 }
 
+#ifdef DRIVER_PASSTHRU_MODE
+static bool wonder_ast_override = true;
+module_param(wonder_ast_override, bool, 0644);
+MODULE_PARM_DESC(wonder_ast_override,
+		 "Route Wondertap unicast raw Data frames via registered remote peer AST entry (enables HW A-MPDU/BA)");
+
+static unsigned int wonder_ast_overrides;
+module_param(wonder_ast_overrides, uint, 0444);
+MODULE_PARM_DESC(wonder_ast_overrides,
+		 "Count of Wondertap unicast raw Data frames routed via remote peer AST entry");
+
+static void dp_tx_passthru_peer_ast(struct dp_soc *soc, struct dp_vdev *vdev,
+				    struct dp_tx_desc_s *tx_desc,
+				    uint16_t *ast_idx, uint16_t *ast_hash)
+{
+	qdf_nbuf_t nbuf = tx_desc->nbuf;
+	struct dp_peer *peer;
+	uint8_t *wh;
+
+	if (!nbuf || qdf_nbuf_len(nbuf) < 24)
+		return;
+	wh = qdf_nbuf_data(nbuf);
+	/* 802.11 Data frames only, unicast receiver (addr1) */
+	if ((wh[0] & 0x0c) != 0x08 || (wh[4] & 1))
+		return;
+	peer = dp_peer_find_hash_find(soc, wh + 4, 0, vdev->vdev_id,
+				      DP_MOD_ID_TX);
+	if (!peer)
+		return;
+	if (peer->peer_id != HTT_INVALID_PEER &&
+	    peer->valid &&
+	    peer->authorize &&
+	    peer->peer_state == DP_PEER_STATE_ACTIVE &&
+	    qdf_mem_cmp(peer->mac_addr.raw, vdev->mac_addr.raw,
+			QDF_MAC_ADDR_SIZE)) {
+		*ast_idx = peer->ast_idx;
+		*ast_hash = peer->ast_hash;
+		if (wonder_ast_overrides++ < 3)
+			pr_info("WONDER_AST: TX via peer " QDF_MAC_ADDR_FMT " ast=%u hash=%u (self=%u)\n",
+				QDF_MAC_ADDR_REF(peer->mac_addr.raw),
+				peer->ast_idx, peer->ast_hash,
+				vdev->bss_ast_idx);
+	}
+	dp_peer_unref_delete(peer, DP_MOD_ID_TX);
+}
+#endif
+
 QDF_STATUS
 dp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,
 		    struct dp_tx_desc_s *tx_desc, uint16_t fw_metadata,
@@ -1816,6 +1865,13 @@ dp_tx_hw_enqueue_be(struct dp_soc *soc, struct dp_vdev *vdev,
 					     tx_exc_metadata,
 					     &ast_idx, &ast_hash);
 	}
+
+#ifdef DRIVER_PASSTHRU_MODE
+	if (READ_ONCE(wonder_ast_override) && !tx_exc_metadata &&
+	    vdev->opmode == wlan_op_mode_passthru)
+		dp_tx_passthru_peer_ast(soc, vdev, tx_desc, &ast_idx,
+					&ast_hash);
+#endif
 
 	hal_tx_desc_cached = (void *)cached_desc;
 

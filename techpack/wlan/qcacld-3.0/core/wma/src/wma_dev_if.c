@@ -37,6 +37,7 @@
 #include "qdf_nbuf.h"
 #include "qdf_types.h"
 #include "qdf_mem.h"
+#include <linux/delay.h>
 
 #include "wma_types.h"
 #include "lim_api.h"
@@ -8012,3 +8013,227 @@ QDF_STATUS wma_send_multi_pdev_vdev_set_params(enum mlme_dev_setparam param_type
 	}
 	return status;
 }
+
+#ifdef DRIVER_PASSTHRU_MODE
+QDF_STATUS wma_wondertap_add_peer(uint8_t vdev_id, const uint8_t *peer_mac,
+				  uint16_t aid, uint32_t freq,
+				  enum phy_ch_width ch_width, uint8_t nss)
+{
+	static const uint16_t rates_11a[SIR_NUM_11A_RATES] = {
+		0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c
+	};
+	static const uint16_t rates_11b[SIR_NUM_11B_RATES] = {
+		0x82, 0x84, 0x8b, 0x96
+	};
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	void *dp_soc = cds_get_context(QDF_MODULE_ID_SOC);
+	uint8_t mac_copy[QDF_MAC_ADDR_SIZE];
+	tpAddStaParams sta;
+	QDF_STATUS status;
+	bool is_5ghz;
+	uint8_t eff_nss;
+	enum phy_ch_width eff_bw;
+	int i;
+
+	if (!wma || !dp_soc || !peer_mac || vdev_id >= wma->max_bssid)
+		return QDF_STATUS_E_INVAL;
+	if (!wma->interfaces[vdev_id].vdev ||
+	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_mem_copy(mac_copy, peer_mac, QDF_MAC_ADDR_SIZE);
+	if (qdf_is_macaddr_zero((struct qdf_mac_addr *)mac_copy) ||
+	    qdf_is_macaddr_group((struct qdf_mac_addr *)mac_copy))
+		return QDF_STATUS_E_INVAL;
+
+	if (cdp_find_peer_exist_on_vdev(dp_soc, vdev_id, mac_copy))
+		return QDF_STATUS_E_EXISTS;
+
+	status = wma_create_peer(wma, mac_copy, NULL, WMI_PEER_TYPE_DEFAULT,
+				 vdev_id, NULL, false);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		wma_err("WONDER_PEER: wma_create_peer failed vdev=%u mac=" QDF_MAC_ADDR_FMT " status=%d",
+			vdev_id, QDF_MAC_ADDR_REF(mac_copy), status);
+		return status;
+	}
+
+	sta = qdf_mem_malloc(sizeof(*sta));
+	if (!sta) {
+		wma_remove_peer(wma, mac_copy, vdev_id, false);
+		return QDF_STATUS_E_NOMEM;
+	}
+	qdf_mem_zero(sta, sizeof(*sta));
+
+	is_5ghz = WLAN_REG_IS_5GHZ_CH_FREQ(freq);
+	eff_nss = (nss >= 1 && nss <= 2) ? nss : 2;
+	eff_bw = ch_width;
+	if (!is_5ghz && eff_bw > CH_WIDTH_40MHZ)
+		eff_bw = CH_WIDTH_40MHZ;
+	if (eff_bw > CH_WIDTH_80MHZ)
+		eff_bw = CH_WIDTH_80MHZ;
+
+	qdf_mem_copy(sta->staMac, mac_copy, QDF_MAC_ADDR_SIZE);
+	qdf_mem_copy(sta->bssId, mac_copy, QDF_MAC_ADDR_SIZE);
+	sta->staType = STA_ENTRY_PEER;
+	sta->assocId = aid ? aid : 1;
+	sta->sessionId = vdev_id;
+	sta->smesessionId = vdev_id;
+	sta->listenInterval = 1;
+	sta->wmmEnabled = 1;
+	sta->nwType = is_5ghz ? eSIR_11A_NW_TYPE : eSIR_11G_NW_TYPE;
+	sta->ch_width = eff_bw;
+	sta->nss = eff_nss;
+	sta->bcn_tx_nss = eff_nss;
+	sta->maxTxPower = 20;
+
+	/* Disable unused maps before populating supported rates */
+	sta->supportedRates.vhtRxMCSMap = 0xffff;
+	sta->supportedRates.vhtTxMCSMap = 0xffff;
+#ifdef WLAN_FEATURE_11AX
+	sta->supportedRates.rx_he_mcs_map_lt_80 = 0xffff;
+	sta->supportedRates.tx_he_mcs_map_lt_80 = 0xffff;
+	sta->supportedRates.rx_he_mcs_map_160 = 0xffff;
+	sta->supportedRates.tx_he_mcs_map_160 = 0xffff;
+	sta->supportedRates.rx_he_mcs_map_80_80 = 0xffff;
+	sta->supportedRates.tx_he_mcs_map_80_80 = 0xffff;
+#endif
+
+	for (i = 0; i < SIR_NUM_11A_RATES; i++)
+		sta->supportedRates.llaRates[i] = rates_11a[i];
+	if (!is_5ghz) {
+		for (i = 0; i < SIR_NUM_11B_RATES; i++)
+			sta->supportedRates.llbRates[i] = rates_11b[i];
+	}
+
+	/* HT 2x2 MCS 0-15, LDPC, SGI, A-MPDU */
+	sta->htCapable = 1;
+	sta->mimoPS = eSIR_HT_MIMO_PS_NO_LIMIT;
+	sta->maxAmpduSize = 3;
+	sta->maxAmpduDensity = 0;
+	sta->fShortGI20Mhz = 1;
+	sta->fShortGI40Mhz = (eff_bw >= CH_WIDTH_40MHZ) ? 1 : 0;
+	sta->htLdpcCapable = 1;
+	sta->ht_caps = 0x01ef;
+	sta->supportedRates.supportedMCSSet[0] = 0xff;
+	if (eff_nss >= 2)
+		sta->supportedRates.supportedMCSSet[1] = 0xff;
+
+	/* VHT 80MHz 2x2 MCS 0-9, LDPC, SGI80, Max A-MPDU exp=7 */
+	if (is_5ghz) {
+		uint16_t vht_mcs_map = (eff_nss >= 2) ? 0xfffa : 0xfffe;
+
+		sta->vhtCapable = 1;
+		sta->vhtSupportedRxNss = eff_nss;
+		sta->vhtLdpcCapable = 1;
+		sta->maxAmpduSize = 7;
+		sta->vht_caps = 0x038179b2;
+		sta->supportedRates.vhtRxMCSMap = vht_mcs_map;
+		sta->supportedRates.vhtTxMCSMap = vht_mcs_map;
+	}
+
+	status = wma_send_peer_assoc(wma, sta->nwType, sta);
+	qdf_mem_free(sta);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		wma_err("WONDER_PEER: wma_send_peer_assoc failed vdev=%u mac=" QDF_MAC_ADDR_FMT " status=%d",
+			vdev_id, QDF_MAC_ADDR_REF(mac_copy), status);
+		wma_remove_peer(wma, mac_copy, vdev_id, false);
+		return status;
+	}
+
+	cdp_peer_state_update(dp_soc, mac_copy, OL_TXRX_PEER_STATE_AUTH);
+	pr_info("WONDER_PEER: added vdev=%u mac=" QDF_MAC_ADDR_FMT " aid=%u freq=%u bw=%u nss=%u\n",
+		vdev_id, QDF_MAC_ADDR_REF(mac_copy), aid ? aid : 1,
+		freq, eff_bw, eff_nss);
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS wma_wondertap_set_peer_auth(uint8_t vdev_id, const uint8_t *peer_mac,
+				       bool authorized)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	void *dp_soc = cds_get_context(QDF_MODULE_ID_SOC);
+	uint8_t mac_copy[QDF_MAC_ADDR_SIZE];
+
+	if (!wma || !dp_soc || !peer_mac || vdev_id >= wma->max_bssid)
+		return QDF_STATUS_E_INVAL;
+	if (!wma->interfaces[vdev_id].vdev ||
+	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_mem_copy(mac_copy, peer_mac, QDF_MAC_ADDR_SIZE);
+	if (!cdp_find_peer_exist_on_vdev(dp_soc, vdev_id, mac_copy))
+		return QDF_STATUS_E_EMPTY;
+
+	cdp_peer_state_update(dp_soc, mac_copy,
+			      authorized ? OL_TXRX_PEER_STATE_AUTH :
+					   OL_TXRX_PEER_STATE_DISC);
+	pr_info("WONDER_PEER: auth=%d vdev=%u mac=" QDF_MAC_ADDR_FMT "\n",
+		authorized ? 1 : 0, vdev_id, QDF_MAC_ADDR_REF(mac_copy));
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS wma_wondertap_del_peer(uint8_t vdev_id, const uint8_t *peer_mac)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	void *dp_soc = cds_get_context(QDF_MODULE_ID_SOC);
+	uint8_t mac_copy[QDF_MAC_ADDR_SIZE];
+	QDF_STATUS status;
+
+	if (!wma || !dp_soc || !peer_mac || vdev_id >= wma->max_bssid)
+		return QDF_STATUS_E_INVAL;
+	if (!wma->interfaces[vdev_id].vdev ||
+	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_mem_copy(mac_copy, peer_mac, QDF_MAC_ADDR_SIZE);
+	if (!cdp_find_peer_exist_on_vdev(dp_soc, vdev_id, mac_copy))
+		return QDF_STATUS_E_EMPTY;
+
+	/* Stop routing new TX frames through this peer's AST entry and let
+	 * in-flight TCL descriptors drain before deleting the peer in FW.
+	 */
+	cdp_peer_state_update(dp_soc, mac_copy, OL_TXRX_PEER_STATE_DISC);
+	msleep(25);
+
+	status = wma_remove_peer(wma, mac_copy, vdev_id, false);
+	pr_info("WONDER_PEER: deleted vdev=%u mac=" QDF_MAC_ADDR_FMT " status=%d\n",
+		vdev_id, QDF_MAC_ADDR_REF(mac_copy), status);
+	return status;
+}
+
+int wma_wondertap_get_tsf(uint8_t vdev_id, uint32_t *tsf_us, uint64_t *mono_us)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+
+	if (!wma || !wma->wmi_handle || vdev_id >= wma->max_bssid)
+		return -ENODEV;
+	if (!wma->interfaces[vdev_id].vdev ||
+	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return -ENODEV;
+
+	return wmi_wonder_get_tsf(wma->wmi_handle, vdev_id, tsf_us, mono_us);
+}
+
+int wma_wondertap_send_schedule(uint8_t vdev_id, uint32_t next_idx,
+				uint32_t dwell_tu, uint32_t switch_tsf,
+				uint32_t count, const uint32_t *freqs,
+				const uint32_t *bws, const uint32_t *roles)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+
+	if (!wma || !wma->wmi_handle || vdev_id >= wma->max_bssid)
+		return -ENODEV;
+	if (!wma->interfaces[vdev_id].vdev ||
+	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return -ENODEV;
+
+	return wmi_wonder_send_schedule(wma->wmi_handle, vdev_id, next_idx,
+					dwell_tu, switch_tsf, count,
+					freqs, bws, roles);
+}
+
+void wma_wondertap_get_fw_caps(bool *svc496, bool *svc506)
+{
+	wmi_wonder_get_fw_caps(svc496, svc506);
+}
+#endif /* DRIVER_PASSTHRU_MODE */

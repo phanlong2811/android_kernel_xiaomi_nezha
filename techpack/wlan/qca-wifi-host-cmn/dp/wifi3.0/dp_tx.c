@@ -9931,34 +9931,55 @@ void hal_tx_comp_get_status_wrapper(struct dp_soc *soc,
  *
  * Return: void
  */
+extern unsigned int g_wonder_data_tid;
+atomic64_t g_wonder_tx_frames = ATOMIC64_INIT(0);
+atomic64_t g_wonder_tx_backpressure = ATOMIC64_INIT(0);
+
 static inline
 void dp_tx_set_metadata_passthru(struct dp_vdev *vdev, qdf_nbuf_t nbuf,
 				 struct dp_tx_msdu_info_s *msdu_info)
 {
-	qdf_wonder_txd_t *txd;
+	uint8_t *data = qdf_nbuf_data(nbuf);
+	uint32_t len = qdf_nbuf_len(nbuf);
+	uint16_t rt_len = qdf_nbuf_get_radiotap_len(nbuf);
+	uint8_t *hdr;
+	uint8_t fc0, tid = 0;
 
 	/*
-	 * nbuf data would start at the radiotap header so push size
-	 * is just the wonder txd size.
+	 * Parse TX metadata directly from the 802.11 header following radiotap
+	 * instead of pushing headroom for wonder_txd, so raw AF_PACKET callers
+	 * (e.g. owly) work cleanly without skb_under_panic.
 	 */
-	qdf_nbuf_push_head(nbuf, sizeof(qdf_wonder_txd_t));
+	if (qdf_unlikely(len < rt_len + 10)) {
+		msdu_info->is_unicast = 0;
+		msdu_info->frame_type = IEEE80211_FTYPE_DATA;
+		msdu_info->tid = 0;
+		return;
+	}
 
-	txd = (qdf_wonder_txd_t *)qdf_nbuf_data(nbuf);
-	msdu_info->is_unicast = txd->is_unicast;
-	msdu_info->frame_type = txd->frame_type;
+	hdr = data + rt_len;
+	fc0 = hdr[0];
+	msdu_info->frame_type = fc0 & 0x0c;
+	msdu_info->is_unicast = !(hdr[4] & 0x01);
 
-	/*
-	 * ToDo: Abstract the ieee enums for ftype
-	 */
-	if (!msdu_info->is_unicast || txd->tid >= 8)
+	if ((msdu_info->frame_type == IEEE80211_FTYPE_DATA) &&
+	    (fc0 & 0x80) && (len >= rt_len + 26)) {
+		tid = hdr[24] & 0x07;
+		if (msdu_info->is_unicast && g_wonder_data_tid >= 1 &&
+		    g_wonder_data_tid <= 7)
+			tid = (uint8_t)g_wonder_data_tid;
+		/* SWAR for HW: enable WEP bit in raw-mode A-MSDU frames */
+		if (vdev->raw_mode_war && (hdr[24] & IEEE80211_QOS_AMSDU))
+			hdr[1] |= IEEE80211_FC1_WEP;
+	}
+
+	if (!msdu_info->is_unicast || tid >= 8)
 		msdu_info->tid = 0;
 	else if (msdu_info->frame_type == IEEE80211_FTYPE_MGMT ||
 		 msdu_info->frame_type == IEEE80211_FTYPE_CTL)
 		msdu_info->tid = 6;
 	else
-		msdu_info->tid = txd->tid;
-
-	qdf_nbuf_pull_head(nbuf, sizeof(qdf_wonder_txd_t));
+		msdu_info->tid = tid;
 }
 
 qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
@@ -9996,9 +10017,15 @@ qdf_nbuf_t dp_tx_send_passthru(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 	/*
 	 * Pull the radiotap header before enqueueing the frame to TCL.
 	 */
+	if (qdf_unlikely(qdf_nbuf_len(nbuf) <= qdf_nbuf_get_radiotap_len(nbuf)))
+		return nbuf;
 	qdf_nbuf_pull_head(nbuf, qdf_nbuf_get_radiotap_len(nbuf));
 
 	nbuf = dp_tx_send_msdu_single(vdev, nbuf, &msdu_info, peer_id, NULL);
+	if (nbuf)
+		atomic64_inc(&g_wonder_tx_backpressure);
+	else
+		atomic64_inc(&g_wonder_tx_frames);
 
 	return nbuf;
 }

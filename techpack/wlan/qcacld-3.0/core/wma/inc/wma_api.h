@@ -1045,4 +1045,19 @@ wma_get_fw_active_apf_mode(enum active_apf_mode mode)
 	return WMI_HOST_ACTIVE_APF_DISABLED;
 }
 #endif /* FEATURE_WLAN_APF */
+
+#ifdef DRIVER_PASSTHRU_MODE
+QDF_STATUS wma_wondertap_add_peer(uint8_t vdev_id, const uint8_t *peer_mac,
+				  uint16_t aid, uint32_t freq,
+				  enum phy_ch_width ch_width, uint8_t nss);
+QDF_STATUS wma_wondertap_set_peer_auth(uint8_t vdev_id, const uint8_t *peer_mac,
+				       bool authorized);
+QDF_STATUS wma_wondertap_del_peer(uint8_t vdev_id, const uint8_t *peer_mac);
+int wma_wondertap_get_tsf(uint8_t vdev_id, uint32_t *tsf_us, uint64_t *mono_us);
+int wma_wondertap_send_schedule(uint8_t vdev_id, uint32_t next_idx,
+				uint32_t dwell_tu, uint32_t switch_tsf,
+				uint32_t count, const uint32_t *freqs,
+				const uint32_t *bws, const uint32_t *roles);
+void wma_wondertap_get_fw_caps(bool *svc496, bool *svc506);
+#endif
 #endif /* WMA_API_H */

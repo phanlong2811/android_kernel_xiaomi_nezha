@@ -7624,6 +7624,13 @@ static QDF_STATUS dp_peer_delete_wifi3(struct cdp_soc_t *soc_hdl,
 
 	peer->valid = 0;
 
+#ifdef DRIVER_PASSTHRU_MODE
+	if (vdev->opmode == wlan_op_mode_passthru && !peer->bss_peer &&
+	    (dp_peer_state_cmp(peer, DP_PEER_STATE_ACTIVE) ||
+	     dp_peer_state_cmp(peer, DP_PEER_STATE_INIT)))
+		dp_peer_update_state(soc, peer, DP_PEER_STATE_LOGICAL_DELETE);
+#endif
+
 	dp_rx_fst_inv_peer_id(soc, peer);
 	dp_cfg_event_record_peer_evt(soc, DP_CFG_EVENT_PEER_DELETE, peer,
 				     vdev, 0);
@@ -12843,6 +12850,13 @@ dp_peer_teardown_wifi3(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 		dp_peer_unref_delete(peer, DP_MOD_ID_CDP);
 		return QDF_STATUS_SUCCESS;
 	}
+
+#ifdef DRIVER_PASSTHRU_MODE
+	if (peer->vdev && peer->vdev->opmode == wlan_op_mode_passthru &&
+	    (dp_peer_state_cmp(peer, DP_PEER_STATE_ACTIVE) ||
+	     dp_peer_state_cmp(peer, DP_PEER_STATE_INIT)))
+		dp_peer_update_state(soc, peer, DP_PEER_STATE_LOGICAL_DELETE);
+#endif
 
 	status = dp_wds_hash_cleanup_by_peer_id(soc, vdev_id, peer->peer_id);
 
