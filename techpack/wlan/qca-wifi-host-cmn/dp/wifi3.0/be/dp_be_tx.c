@@ -1768,7 +1768,8 @@ static inline void dp_tx_print_bank_profile_config(struct dp_soc_be *be_soc,
 }
 
 #ifdef DRIVER_PASSTHRU_MODE
-static bool wonder_ast_override = true;
+/* Off: discovery failed with it on (0/5 vs 5/5), cause not found yet. */
+static bool wonder_ast_override;
 module_param(wonder_ast_override, bool, 0644);
 MODULE_PARM_DESC(wonder_ast_override,
 		 "Route Wondertap unicast raw Data frames via registered remote peer AST entry (enables HW A-MPDU/BA)");

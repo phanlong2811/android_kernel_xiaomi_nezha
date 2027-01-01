@@ -229,7 +229,7 @@ struct rx_pkt_tlvs {
 	HAL_RX_MSDU_END(_rx_pkt_tlv).flow_id_toeplitz
 
 #ifdef DRIVER_PASSTHRU_MODE
-/* not subscribed, see MSDU_END_WMASK */
+/* Always 0: not subscribed (see MSDU_END_WMASK), so radiotap TSFT on passthru RX is not a real time. */
 #define HAL_RX_TLV_GET_PPDU_START_TS_31_0(_rx_pkt_tlv) ((void)(_rx_pkt_tlv), 0)
 #endif
 

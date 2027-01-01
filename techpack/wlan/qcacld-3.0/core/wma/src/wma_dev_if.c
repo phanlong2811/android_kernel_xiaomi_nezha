@@ -8015,6 +8015,15 @@ QDF_STATUS wma_send_multi_pdev_vdev_set_params(enum mlme_dev_setparam param_type
 }
 
 #ifdef DRIVER_PASSTHRU_MODE
+/* The vdev's self peer belongs to vdev teardown; wonder_peer must never own it. */
+static bool wma_wondertap_is_self_mac(tp_wma_handle wma, uint8_t vdev_id,
+				      const uint8_t *mac)
+{
+	return !qdf_mem_cmp(wlan_vdev_mlme_get_macaddr(
+				wma->interfaces[vdev_id].vdev),
+			    mac, QDF_MAC_ADDR_SIZE);
+}
+
 QDF_STATUS wma_wondertap_add_peer(uint8_t vdev_id, const uint8_t *peer_mac,
 				  uint16_t aid, uint32_t freq,
 				  enum phy_ch_width ch_width, uint8_t nss)
@@ -8039,6 +8048,8 @@ QDF_STATUS wma_wondertap_add_peer(uint8_t vdev_id, const uint8_t *peer_mac,
 		return QDF_STATUS_E_INVAL;
 	if (!wma->interfaces[vdev_id].vdev ||
 	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return QDF_STATUS_E_INVAL;
+	if (wma_wondertap_is_self_mac(wma, vdev_id, peer_mac))
 		return QDF_STATUS_E_INVAL;
 
 	qdf_mem_copy(mac_copy, peer_mac, QDF_MAC_ADDR_SIZE);
@@ -8158,6 +8169,8 @@ QDF_STATUS wma_wondertap_set_peer_auth(uint8_t vdev_id, const uint8_t *peer_mac,
 		return QDF_STATUS_E_INVAL;
 	if (!wma->interfaces[vdev_id].vdev ||
 	    wma->interfaces[vdev_id].type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
+		return QDF_STATUS_E_INVAL;
+	if (wma_wondertap_is_self_mac(wma, vdev_id, peer_mac))
 		return QDF_STATUS_E_INVAL;
 
 	qdf_mem_copy(mac_copy, peer_mac, QDF_MAC_ADDR_SIZE);

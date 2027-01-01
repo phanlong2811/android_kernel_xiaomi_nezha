@@ -285,8 +285,6 @@ int __wlan_hdd_stop_wondertap_intf(struct hdd_context *hdd_ctx,
 	struct passthru_peer_tbl_entry *peer_tbl;
 	uint8_t vdev_id = adapter->deflink->vdev_id;
 	uint8_t i;
-	struct hdd_adapter *sta_adapter;
-	struct wlan_hdd_link_info *sta_link_info;
 
 	wlan_hdd_netif_queue_control(adapter,
 				     WLAN_STOP_ALL_NETIF_QUEUE_N_CARRIER,
@@ -354,13 +352,6 @@ int __wlan_hdd_stop_wondertap_intf(struct hdd_context *hdd_ctx,
 	ucfg_fwol_configure_global_params(hdd_ctx->psoc, hdd_ctx->pdev);
 
 	wma_enable_disable_imps(hdd_ctx->pdev->pdev_objmgr.wlan_pdev_id, 1);
-
-	sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
-	if (sta_adapter) {
-		hdd_adapter_for_each_active_link_info(sta_adapter,
-						      sta_link_info)
-			wlan_hdd_set_powersave(sta_link_info, true, 0);
-	}
 
 	if (!hdd_is_any_interface_open(hdd_ctx))
 		hdd_psoc_idle_timer_start(hdd_ctx);
@@ -2284,12 +2275,15 @@ static void wonder_enable_sysctl_register(void)
 
 static void wonder_enable_sysctl_unregister(void)
 {
+	struct ctl_table_header *hdr;
+
 	mutex_lock(&wonder_enable_sysctl_lock);
-	if (wonder_enable_sysctl_hdr) {
-		unregister_net_sysctl_table(wonder_enable_sysctl_hdr);
-		wonder_enable_sysctl_hdr = NULL;
-	}
+	hdr = wonder_enable_sysctl_hdr;
+	wonder_enable_sysctl_hdr = NULL;
 	mutex_unlock(&wonder_enable_sysctl_lock);
+	/* Unregister waits for running handlers, which take the lock. */
+	if (hdr)
+		unregister_net_sysctl_table(hdr);
 }
 
 int wlan_hdd_wondertap_register_ops(struct device *dev)
@@ -2495,6 +2489,44 @@ static void wonder_clear_all_peers_locked(void)
 	}
 }
 
+static bool wonder_ctx_present(void)
+{
+	bool present;
+
+	mutex_lock(&g_wt_ctx_mutex);
+	present = g_wt_ctx != NULL;
+	mutex_unlock(&g_wt_ctx_mutex);
+	return present;
+}
+
+/*
+ * A forced cleanup (SSR, driver remove) frees the context behind our back.
+ * Drop the handle and peer table so the next init is not refused.
+ */
+static void wonder_probe_reap_stale_locked(void)
+{
+	if (!wonder_probe_handle || wonder_ctx_present())
+		return;
+	pr_warn("WONDER_PROBE: interface went away; resetting probe state\n");
+	wonder_probe_handle = NULL;
+	qdf_mem_zero(wonder_peers, sizeof(wonder_peers));
+}
+
+/* deinit can bail out early and leave the interface up; keep the handle then. */
+static int wonder_probe_deinit_locked(qdf_wondertap_deinit_params_t *dp)
+{
+	rtnl_lock();
+	wlan_hdd_wondertap_deinit(wonder_probe_handle, dp);
+	rtnl_unlock();
+	if (wonder_ctx_present()) {
+		pr_err("WONDER_PROBE: deinit did not finish; write 0 again\n");
+		return -EBUSY;
+	}
+	wonder_probe_handle = NULL;
+	pr_info("WONDER_PROBE: deinit done\n");
+	return 0;
+}
+
 static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned int cmd;
@@ -2532,20 +2564,18 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 	bw = wonder_mhz_to_bw(wonder_bw);
 
 	mutex_lock(&wonder_probe_lock);
+	wonder_probe_reap_stale_locked();
 	if (cmd == 0) {
+		rc = 0;
 		if (wonder_probe_handle) {
 			wonder_clear_all_peers_locked();
 			qdf_mem_zero(&dp, sizeof(dp));
 			strscpy(dp.country_code, cc, sizeof(dp.country_code));
-			rtnl_lock();
-			wlan_hdd_wondertap_deinit(wonder_probe_handle, &dp);
-			rtnl_unlock();
-			wonder_probe_handle = NULL;
-			pr_info("WONDER_PROBE: deinit done\n");
+			rc = wonder_probe_deinit_locked(&dp);
 		}
-		wonder_probe_last_rc = 0;
+		wonder_probe_last_rc = rc;
 		mutex_unlock(&wonder_probe_lock);
-		return 0;
+		return rc;
 	}
 
 	if (cmd == 3) {
@@ -2572,7 +2602,7 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 		return rc;
 	}
 
-	if (wonder_probe_handle) {
+	if (wonder_probe_handle || wonder_ctx_present()) {
 		pr_warn("WONDER_PROBE: already active; write 0 to deinit first\n");
 		mutex_unlock(&wonder_probe_lock);
 		return -EBUSY;
@@ -2615,11 +2645,9 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 
 		qdf_mem_zero(&dp, sizeof(dp));
 		strscpy(dp.country_code, cc, sizeof(dp.country_code));
-		rtnl_lock();
-		wlan_hdd_wondertap_deinit(wonder_probe_handle, &dp);
-		rtnl_unlock();
-		wonder_probe_handle = NULL;
-		pr_info("WONDER_PROBE: deinit done\n");
+		if (wonder_probe_deinit_locked(&dp))
+			rc = -EBUSY;
+		wonder_probe_last_rc = rc;
 	}
 
 	mutex_unlock(&wonder_probe_lock);
@@ -2629,6 +2657,9 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 static int wonder_probe_get(char *buf, const struct kernel_param *kp)
 {
 	(void)kp;
+	mutex_lock(&wonder_probe_lock);
+	wonder_probe_reap_stale_locked();
+	mutex_unlock(&wonder_probe_lock);
 	return scnprintf(buf, 256,
 			 "active=%d last_rc=%d freq=%u bw=%u phy=%u mcs=%u nss=%u gi=%u retry=%u/%u tid=%u cc=%.2s txf=%lld txbp=%lld\n",
 			 wonder_probe_handle ? 1 : 0, wonder_probe_last_rc,
@@ -2804,8 +2835,10 @@ static int wonder_peer_set(const char *val, const struct kernel_param *kp)
 			wonder_freq, ch_width,
 			(uint8_t)((wonder_nss >= 1 && wonder_nss <= 2) ?
 				  wonder_nss : 2));
-		if (status == QDF_STATUS_SUCCESS ||
-		    status == QDF_STATUS_E_EXISTS) {
+		if (status == QDF_STATUS_E_EXISTS) {
+			/* Someone else's peer: usable, but not ours to delete. */
+			rc = 0;
+		} else if (status == QDF_STATUS_SUCCESS) {
 			wonder_peers[free_idx].in_fw = true;
 			wonder_peers[free_idx].active = true;
 			memcpy(wonder_peers[free_idx].mac, mac, ETH_ALEN);
