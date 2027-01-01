@@ -2624,6 +2624,9 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 	ip.mgmt_retry_limit = (wonder_nonaggr_retry <= 15) ? (u8)wonder_nonaggr_retry : 3;
 	ip.data_retry_limit = (wonder_data_retry <= 15) ? (u8)wonder_data_retry : 3;
 	strscpy(ip.country_code, cc, sizeof(ip.country_code));
+	/* Without it init refuses a channel that makes the STA MCC. */
+	ip.channel_hopping_enable = READ_ONCE(wonder_allow_mcc) &&
+				    caps.bits.channel_hopping;
 
 	rtnl_lock();
 	rc = wlan_hdd_wondertap_init(&wonder_probe_handle, &ip);
