@@ -1821,7 +1821,8 @@ QDF_STATUS wma_send_peer_assoc(tp_wma_handle wma,
 	 * the other end as the new peer address; in sta mode, use bss id to
 	 * be the new peer address
 	 */
-	if ((wma_is_vdev_in_ap_mode(wma, params->smesessionId))
+	if ((wma_is_vdev_in_ap_mode(wma, params->smesessionId)) ||
+	    (intr->type == WMI_VDEV_TYPE_WIFI_PASSTHRU)
 #ifdef FEATURE_WLAN_TDLS
 	    || (STA_ENTRY_TDLS_PEER == params->staType)
 #endif /* FEATURE_WLAN_TDLS */
@@ -2071,7 +2072,8 @@ QDF_STATUS wma_send_peer_assoc(tp_wma_handle wma,
 	wma_populate_peer_puncture(cmd, des_chan);
 	wma_populate_peer_mlo_cap(cmd, params);
 
-	if (!wma_is_vdev_in_ap_mode(wma, params->smesessionId))
+	if (!wma_is_vdev_in_ap_mode(wma, params->smesessionId) &&
+	    intr->type != WMI_VDEV_TYPE_WIFI_PASSTHRU)
 		intr->nss = cmd->peer_nss;
 	wma_objmgr_set_peer_mlme_nss(wma, cmd->peer_mac, cmd->peer_nss);
 

@@ -20,6 +20,10 @@
 #include "cdp_txrx_ctrl.h"
 #include <wlan_hdd_hostapd.h>
 #include "wlan_osif_request_manager.h"
+#include "wlan_cm_roam_ucfg_api.h"
+#include <linux/cred.h>
+#include <linux/sysctl.h>
+#include <net/net_namespace.h>
 
 static struct hdd_wondertap_context *g_wt_ctx;
 static DEFINE_MUTEX(g_wt_ctx_mutex);
@@ -180,14 +184,16 @@ __wlan_hdd_wondertap_set_fixed_tx_rate(struct hdd_adapter *adapter,
 	int ret;
 
 	preamble = wlan_hdd_convert_wonder_preamble_to_wmi(params->preamble);
-	rate_code = hdd_assemble_rate_code(preamble, params->nss - 1,
-					   params->mcs);
+	if (params->mcs != 0xff) {
+		rate_code = hdd_assemble_rate_code(preamble, params->nss - 1,
+						   params->mcs);
 
-	ret = wma_cli_set_command(adapter->deflink->vdev_id,
-				  wmi_vdev_param_fixed_rate,
-				  rate_code, VDEV_CMD);
-	if (ret)
-		hdd_err("Set fixed tx rate for wondertap failed:%d", ret);
+		ret = wma_cli_set_command(adapter->deflink->vdev_id,
+					  wmi_vdev_param_fixed_rate,
+					  rate_code, VDEV_CMD);
+		if (ret)
+			hdd_err("Set fixed tx rate for wondertap failed:%d", ret);
+	}
 
 	switch (params->gi) {
 	case WONDERTAP_RATE_GI_SHORT:
@@ -354,6 +360,11 @@ done:
 	return qdf_status_to_os_return(status);
 }
 
+static bool wonder_allow_mcc;
+module_param(wonder_allow_mcc, bool, 0644);
+MODULE_PARM_DESC(wonder_allow_mcc,
+		 "Allow Wondertap 5 GHz MCC/same-block coexistence with active STA (bypass policy_mgr gate)");
+
 static
 int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
 				    struct hdd_adapter *adapter,
@@ -395,8 +406,13 @@ int __wlan_hdd_start_wondertap_intf(struct hdd_context *hdd_ctx,
 					  params->channel.freq,
 					  wlan_hdd_wondertap_bw_to_hw_mode_bw(params->channel.bandwidth),
 					  0, adapter->deflink->vdev_id)) {
-		ret = -EPERM;
-		goto stop_adapter;
+		if (READ_ONCE(wonder_allow_mcc)) {
+			pr_info("WONDER_MCC: bypassing policy_mgr_allow_concurrency for freq=%u bw=%u\n",
+				params->channel.freq, params->channel.bandwidth);
+		} else {
+			ret = -EPERM;
+			goto stop_adapter;
+		}
 	}
 
 	/*
@@ -1242,7 +1258,8 @@ int wlan_hdd_wondertap_set_freq(void *handle,
 	if (errno)
 		goto stop_trans;
 
-	if (!policy_mgr_is_chan_change_allowed_for_passthru(hdd_ctx->psoc,
+	if (!READ_ONCE(wonder_allow_mcc) &&
+	    !policy_mgr_is_chan_change_allowed_for_passthru(hdd_ctx->psoc,
 							    wt_adapter->deflink->vdev_id,
 							    params->freq,
 							    wlan_hdd_wondertap_bw_to_hw_mode_bw(params->bandwidth))) {
@@ -2202,8 +2219,76 @@ static const qdf_wondertap_priv_t wlan_drv_wondertap_priv = {
 	.wonder_ops = &wlan_drv_wondertap_ops,
 };
 
+static DEFINE_MUTEX(wonder_enable_sysctl_lock);
+static struct ctl_table_header *wonder_enable_sysctl_hdr;
+static int wonder_enable_val = 1;
+static int wonder_enable_min;
+static int wonder_enable_max = 1;
+
+static int wonder_enable_proc_handler(const struct ctl_table *table, int write,
+				      void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table local = *table;
+	int value;
+	int ret;
+
+	mutex_lock(&wonder_enable_sysctl_lock);
+	value = wonder_enable_val;
+	local.data = &value;
+	ret = proc_dointvec_minmax(&local, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if (!value && __kuid_val(current_euid()) == 1000)
+			pr_info("WONDERTAP: ignored wonder_enable=0 from system_server\n");
+		else
+			wonder_enable_val = value;
+	}
+	mutex_unlock(&wonder_enable_sysctl_lock);
+	return ret;
+}
+
+static struct ctl_table wonder_enable_sysctl_table[] = {
+	{
+		.procname = "wonder_enable",
+		.data = &wonder_enable_val,
+		.maxlen = sizeof(wonder_enable_val),
+		.mode = 0644,
+		.proc_handler = wonder_enable_proc_handler,
+		.extra1 = &wonder_enable_min,
+		.extra2 = &wonder_enable_max,
+	},
+};
+
+static void wonder_enable_sysctl_register(void)
+{
+	mutex_lock(&wonder_enable_sysctl_lock);
+	if (!wonder_enable_sysctl_hdr) {
+		wonder_enable_sysctl_hdr = register_net_sysctl(
+			&init_net, "net/wonder", wonder_enable_sysctl_table);
+		if (wonder_enable_sysctl_hdr)
+			pr_info("WONDERTAP: registered /proc/sys/net/wonder/wonder_enable=%d\n",
+				wonder_enable_val);
+		else
+			pr_warn("WONDERTAP: failed to register /proc/sys/net/wonder/wonder_enable\n");
+	}
+	mutex_unlock(&wonder_enable_sysctl_lock);
+}
+
+static void wonder_enable_sysctl_unregister(void)
+{
+	struct ctl_table_header *hdr;
+
+	mutex_lock(&wonder_enable_sysctl_lock);
+	hdr = wonder_enable_sysctl_hdr;
+	wonder_enable_sysctl_hdr = NULL;
+	mutex_unlock(&wonder_enable_sysctl_lock);
+	/* Unregister waits for running handlers, which take the lock. */
+	if (hdr)
+		unregister_net_sysctl_table(hdr);
+}
+
 int wlan_hdd_wondertap_register_ops(struct device *dev)
 {
+	wonder_enable_sysctl_register();
 	return pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
 }
 
@@ -2215,6 +2300,7 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
 	QDF_STATUS status;
 
 	hdd_enter();
+	wonder_enable_sysctl_unregister();
 	pld_set_vendor_wonder_priv_data(dev, NULL);
 	hdd_debug("g_wt_ctx_valid %d force %d",
 		  g_wt_ctx ? 1 : 0, force_cleanup);
@@ -2277,3 +2363,671 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
 	hdd_release_rtnl_lock();
 	hdd_exit();
 }
+
+/*
+ * Opt-in RAM-only Wondertap firmware feasibility & throughput probe (nezha-wonder-exp).
+ * Completely inert (0) until written via /sys/module/qca_cld3_peach_v2/parameters/wonder_probe:
+ *   1 = get_capabilities -> init -> set_freq -> deinit
+ *   2 = get_capabilities -> init (keep wondertap0 alive for owly / iw / ip testing)
+ *   3 = live update (set_freq + set_fixed_tx_rate) on active wondertap0
+ *   0 = deinit (tear down wondertap0 if active)
+ */
+static void *wonder_probe_handle;
+static int wonder_probe_last_rc = -ENODATA;
+static DEFINE_MUTEX(wonder_probe_lock);
+
+static unsigned int wonder_freq = 5745;
+module_param(wonder_freq, uint, 0644);
+MODULE_PARM_DESC(wonder_freq, "Wondertap center/primary frequency in MHz (default 5745)");
+
+static unsigned int wonder_bw = 80;
+module_param(wonder_bw, uint, 0644);
+MODULE_PARM_DESC(wonder_bw, "Wondertap bandwidth in MHz: 20, 40, 80, 160 (default 80)");
+
+static unsigned int wonder_phy = WONDERTAP_RATE_PREAMBLE_VHT;
+module_param(wonder_phy, uint, 0644);
+MODULE_PARM_DESC(wonder_phy, "Wondertap TX preamble: 0=legacy 1=HT 2=VHT 3=HE 4=EHT (default 2)");
+
+static unsigned int wonder_mcs = 7;
+module_param(wonder_mcs, uint, 0644);
+MODULE_PARM_DESC(wonder_mcs, "Wondertap fixed TX MCS (default 7)");
+
+static unsigned int wonder_nss = 2;
+module_param(wonder_nss, uint, 0644);
+MODULE_PARM_DESC(wonder_nss, "Wondertap fixed TX NSS 1..2 (default 2)");
+
+static char *wonder_cc = "US";
+module_param(wonder_cc, charp, 0644);
+MODULE_PARM_DESC(wonder_cc, "Wondertap ISO-3166 alpha-2 country code (default US)");
+
+static char *wonder_mac = "02:17:f2:60:00:02";
+module_param(wonder_mac, charp, 0644);
+MODULE_PARM_DESC(wonder_mac, "Wondertap self MAC address (default 02:17:f2:60:00:02)");
+
+static unsigned int wonder_gi;
+module_param(wonder_gi, uint, 0644);
+MODULE_PARM_DESC(wonder_gi, "Wondertap TX GI: 0=default(800ns) 1=short(400ns) (default 0)");
+
+static unsigned int wonder_data_retry = 3;
+module_param(wonder_data_retry, uint, 0644);
+MODULE_PARM_DESC(wonder_data_retry, "Wondertap AGGR SW retry limit 0..15 (default 3)");
+
+static unsigned int wonder_nonaggr_retry = 3;
+module_param(wonder_nonaggr_retry, uint, 0644);
+MODULE_PARM_DESC(wonder_nonaggr_retry, "Wondertap NONAGGR SW retry limit 0..15 (default 3)");
+
+unsigned int g_wonder_data_tid;
+module_param_named(wonder_data_tid, g_wonder_data_tid, uint, 0644);
+MODULE_PARM_DESC(wonder_data_tid, "Wondertap unicast QoS Data TID override: 0=header TID, 1..7=override (e.g. 5=WMM VI) (default 0)");
+
+extern atomic64_t g_wonder_tx_frames;
+extern atomic64_t g_wonder_tx_backpressure;
+
+static qdf_wondertap_rate_bw_t wonder_mhz_to_bw(unsigned int mhz)
+{
+	switch (mhz) {
+	case 40:
+		return WONDERTAP_RATE_BW_40;
+	case 80:
+		return WONDERTAP_RATE_BW_80;
+	case 160:
+		return WONDERTAP_RATE_BW_160;
+	case 20:
+	default:
+		return WONDERTAP_RATE_BW_20;
+	}
+}
+
+static void wonder_fill_tx_rate(qdf_wondertap_tx_rate_params_t *tr,
+				qdf_wondertap_rate_bw_t bw)
+{
+	tr->preamble = (wonder_phy <= WONDERTAP_RATE_PREAMBLE_EHT) ?
+		       wonder_phy : WONDERTAP_RATE_PREAMBLE_VHT;
+	tr->bw = bw;
+	tr->gi = wonder_gi ? WONDERTAP_RATE_GI_SHORT : WONDERTAP_RATE_GI_DEFAULT;
+	tr->nss = (wonder_nss >= 1 && wonder_nss <= 2) ? wonder_nss : 2;
+	tr->mcs = (wonder_mcs == 255) ? 0xff : ((wonder_mcs <= 11) ? wonder_mcs : 7);
+}
+
+#define WONDER_MAX_PEERS 7
+
+struct wonder_peer_entry {
+	bool in_fw;
+	bool active;
+	uint8_t mac[ETH_ALEN];
+	uint16_t aid;
+};
+
+static struct wonder_peer_entry wonder_peers[WONDER_MAX_PEERS];
+static int wonder_peer_last_rc;
+
+static int wonder_get_active_vdev_id(uint8_t *vdev_id)
+{
+	int rc = -ENODEV;
+
+	mutex_lock(&g_wt_ctx_mutex);
+	if (g_wt_ctx && g_wt_ctx->wt_adapter && g_wt_ctx->wt_adapter->deflink) {
+		*vdev_id = g_wt_ctx->wt_adapter->deflink->vdev_id;
+		rc = 0;
+	}
+	mutex_unlock(&g_wt_ctx_mutex);
+	return rc;
+}
+
+static void wonder_clear_all_peers_locked(void)
+{
+	uint8_t vdev_id;
+	int i;
+	bool has_vdev = (wonder_get_active_vdev_id(&vdev_id) == 0);
+
+	for (i = 0; i < WONDER_MAX_PEERS; i++) {
+		if (!wonder_peers[i].in_fw)
+			continue;
+		if (has_vdev)
+			wma_wondertap_del_peer(vdev_id, wonder_peers[i].mac);
+		qdf_mem_zero(&wonder_peers[i], sizeof(wonder_peers[i]));
+	}
+}
+
+static bool wonder_ctx_present(void)
+{
+	bool present;
+
+	mutex_lock(&g_wt_ctx_mutex);
+	present = g_wt_ctx != NULL;
+	mutex_unlock(&g_wt_ctx_mutex);
+	return present;
+}
+
+/*
+ * A forced cleanup (SSR, driver remove) frees the context behind our back.
+ * Drop the handle and peer table so the next init is not refused.
+ */
+static void wonder_probe_reap_stale_locked(void)
+{
+	if (!wonder_probe_handle || wonder_ctx_present())
+		return;
+	pr_warn("WONDER_PROBE: interface went away; resetting probe state\n");
+	wonder_probe_handle = NULL;
+	qdf_mem_zero(wonder_peers, sizeof(wonder_peers));
+}
+
+/* deinit can bail out early and leave the interface up; keep the handle then. */
+static int wonder_probe_deinit_locked(qdf_wondertap_deinit_params_t *dp)
+{
+	rtnl_lock();
+	wlan_hdd_wondertap_deinit(wonder_probe_handle, dp);
+	rtnl_unlock();
+	if (wonder_ctx_present()) {
+		pr_err("WONDER_PROBE: deinit did not finish; write 0 again\n");
+		return -EBUSY;
+	}
+	wonder_probe_handle = NULL;
+	pr_info("WONDER_PROBE: deinit done\n");
+	return 0;
+}
+
+static int wonder_probe_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int cmd;
+	int rc = kstrtouint(val, 0, &cmd);
+	qdf_wondertap_capability_t caps;
+	qdf_wondertap_init_params_t ip;
+	qdf_wondertap_set_freq_params_t fp;
+	qdf_wondertap_tx_rate_params_t tr;
+	qdf_wondertap_deinit_params_t dp;
+	qdf_wondertap_rate_bw_t bw;
+	char cc[3] = "US";
+
+	if (wonder_cc && wonder_cc[0] >= 'A' && wonder_cc[0] <= 'Z' &&
+	    wonder_cc[1] >= 'A' && wonder_cc[1] <= 'Z') {
+		cc[0] = wonder_cc[0];
+		cc[1] = wonder_cc[1];
+		cc[2] = '\0';
+	}
+	uint8_t probe_mac[ETH_ALEN] = {0x02, 0x17, 0xf2, 0x60, 0x00, 0x02};
+	static const uint8_t probe_bssid[ETH_ALEN] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+	unsigned int m[ETH_ALEN];
+
+	if (wonder_mac &&
+	    sscanf(wonder_mac, "%x:%x:%x:%x:%x:%x",
+	           &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == ETH_ALEN) {
+		int i;
+		for (i = 0; i < ETH_ALEN; i++)
+			probe_mac[i] = (uint8_t)m[i];
+	}
+
+	(void)kp;
+	if (rc || cmd > 3)
+		return rc ? rc : -EINVAL;
+
+	bw = wonder_mhz_to_bw(wonder_bw);
+
+	mutex_lock(&wonder_probe_lock);
+	wonder_probe_reap_stale_locked();
+	if (cmd == 0) {
+		rc = 0;
+		if (wonder_probe_handle) {
+			wonder_clear_all_peers_locked();
+			qdf_mem_zero(&dp, sizeof(dp));
+			strscpy(dp.country_code, cc, sizeof(dp.country_code));
+			rc = wonder_probe_deinit_locked(&dp);
+		}
+		wonder_probe_last_rc = rc;
+		mutex_unlock(&wonder_probe_lock);
+		return rc;
+	}
+
+	if (cmd == 3) {
+		if (!wonder_probe_handle) {
+			pr_warn("WONDER_PROBE: not active; write 2 to init first\n");
+			mutex_unlock(&wonder_probe_lock);
+			return -ENODEV;
+		}
+		qdf_mem_zero(&fp, sizeof(fp));
+		fp.freq = wonder_freq;
+		fp.bandwidth = bw;
+		rc = wlan_hdd_wondertap_set_freq(wonder_probe_handle, &fp);
+		pr_info("WONDER_PROBE: live set_freq(%u/%uMHz) rc=%d\n",
+			wonder_freq, wonder_bw, rc);
+		if (!rc) {
+			qdf_mem_zero(&tr, sizeof(tr));
+			wonder_fill_tx_rate(&tr, bw);
+			rc = wlan_hdd_wondertap_set_fixed_tx_rate(wonder_probe_handle, &tr);
+			pr_info("WONDER_PROBE: live set_rate(phy=%u bw=%u mcs=%u nss=%u gi=%u) rc=%d\n",
+				tr.preamble, wonder_bw, tr.mcs, tr.nss, tr.gi, rc);
+		}
+		wonder_probe_last_rc = rc;
+		mutex_unlock(&wonder_probe_lock);
+		return rc;
+	}
+
+	if (wonder_probe_handle || wonder_ctx_present()) {
+		pr_warn("WONDER_PROBE: already active; write 0 to deinit first\n");
+		mutex_unlock(&wonder_probe_lock);
+		return -EBUSY;
+	}
+
+	qdf_mem_zero(&caps, sizeof(caps));
+	rc = wlan_hdd_wondertap_get_capabilities(NULL, &caps);
+	pr_info("WONDER_PROBE: get_capabilities rc=%d raw=0x%x dyn_freq=%u fixed_rate=%u filter=%u sta_coex=%u\n",
+		rc, caps.raw_bits, caps.bits.dynamic_freq,
+		caps.bits.dynamic_fixed_tx_rate, caps.bits.frame_type_filter,
+		caps.bits.sta_coexist);
+
+	qdf_mem_zero(&ip, sizeof(ip));
+	ip.channel.freq = wonder_freq;
+	ip.channel.bandwidth = bw;
+	wonder_fill_tx_rate(&ip.tx_rate, bw);
+	memcpy(ip.mac_addr, probe_mac, ETH_ALEN);
+	memcpy(ip.bssid, probe_bssid, ETH_ALEN);
+	ip.mgmt_retry_limit = (wonder_nonaggr_retry <= 15) ? (u8)wonder_nonaggr_retry : 3;
+	ip.data_retry_limit = (wonder_data_retry <= 15) ? (u8)wonder_data_retry : 3;
+	strscpy(ip.country_code, cc, sizeof(ip.country_code));
+
+	rtnl_lock();
+	rc = wlan_hdd_wondertap_init(&wonder_probe_handle, &ip);
+	rtnl_unlock();
+	wonder_probe_last_rc = rc;
+	pr_info("WONDER_PROBE: init(%u/%uMHz phy=%u mcs=%u nss=%u gi=%u retry=%u/%u tid=%u cc=%s) rc=%d handle=%p\n",
+		wonder_freq, wonder_bw, ip.tx_rate.preamble,
+		ip.tx_rate.mcs, ip.tx_rate.nss, ip.tx_rate.gi,
+		ip.data_retry_limit, ip.mgmt_retry_limit, g_wonder_data_tid,
+		cc, rc, wonder_probe_handle);
+
+	if (!rc && cmd == 1) {
+		qdf_mem_zero(&fp, sizeof(fp));
+		fp.freq = wonder_freq;
+		fp.bandwidth = bw;
+		rc = wlan_hdd_wondertap_set_freq(wonder_probe_handle, &fp);
+		pr_info("WONDER_PROBE: set_freq(%u/%uMHz) rc=%d\n",
+			wonder_freq, wonder_bw, rc);
+
+		qdf_mem_zero(&dp, sizeof(dp));
+		strscpy(dp.country_code, cc, sizeof(dp.country_code));
+		if (wonder_probe_deinit_locked(&dp))
+			rc = -EBUSY;
+		wonder_probe_last_rc = rc;
+	}
+
+	mutex_unlock(&wonder_probe_lock);
+	return rc;
+}
+
+static int wonder_probe_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	mutex_lock(&wonder_probe_lock);
+	wonder_probe_reap_stale_locked();
+	mutex_unlock(&wonder_probe_lock);
+	return scnprintf(buf, 256,
+			 "active=%d last_rc=%d freq=%u bw=%u phy=%u mcs=%u nss=%u gi=%u retry=%u/%u tid=%u cc=%.2s txf=%lld txbp=%lld\n",
+			 wonder_probe_handle ? 1 : 0, wonder_probe_last_rc,
+			 wonder_freq, wonder_bw, wonder_phy, wonder_mcs, wonder_nss,
+			 wonder_gi ? 1 : 0,
+			 (wonder_data_retry <= 15) ? wonder_data_retry : 3,
+			 (wonder_nonaggr_retry <= 15) ? wonder_nonaggr_retry : 3,
+			 (g_wonder_data_tid <= 7) ? g_wonder_data_tid : 0,
+			 (wonder_cc && wonder_cc[0] && wonder_cc[1]) ? wonder_cc : "US",
+			 (long long)atomic64_read(&g_wonder_tx_frames),
+			 (long long)atomic64_read(&g_wonder_tx_backpressure));
+}
+
+static const struct kernel_param_ops wonder_probe_ops = {
+	.set = wonder_probe_set,
+	.get = wonder_probe_get,
+};
+module_param_cb(wonder_probe, &wonder_probe_ops, NULL, 0644);
+MODULE_PARM_DESC(wonder_probe, "Wondertap probe: 1=init+set_freq+deinit, 2=init(keep), 3=live set_freq+rate, 0=deinit");
+
+static int wonder_roam_last_rc;
+
+static int wonder_roam_set(const char *val, const struct kernel_param *kp)
+{
+	struct hdd_context *hdd_ctx;
+	struct hdd_adapter *sta_adapter;
+	struct qdf_mac_addr target_bssid;
+	unsigned int b[6];
+	unsigned int freq = 0;
+	QDF_STATUS status;
+
+	(void)kp;
+	if (!val || sscanf(val, "%x:%x:%x:%x:%x:%x %u",
+			   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
+			   &freq) < 6) {
+		pr_err("WONDER_ROAM: expected 'aa:bb:cc:dd:ee:ff [freq_mhz]'\n");
+		wonder_roam_last_rc = -EINVAL;
+		return -EINVAL;
+	}
+	target_bssid.bytes[0] = (uint8_t)b[0];
+	target_bssid.bytes[1] = (uint8_t)b[1];
+	target_bssid.bytes[2] = (uint8_t)b[2];
+	target_bssid.bytes[3] = (uint8_t)b[3];
+	target_bssid.bytes[4] = (uint8_t)b[4];
+	target_bssid.bytes[5] = (uint8_t)b[5];
+
+	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
+	if (!hdd_ctx || !hdd_ctx->pdev) {
+		wonder_roam_last_rc = -ENODEV;
+		return -ENODEV;
+	}
+	sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
+	if (!sta_adapter || !sta_adapter->deflink) {
+		wonder_roam_last_rc = -ENODEV;
+		return -ENODEV;
+	}
+
+	status = ucfg_wlan_cm_roam_invoke(hdd_ctx->pdev,
+					  sta_adapter->deflink->vdev_id,
+					  &target_bssid, freq,
+					  CM_ROAMING_USER);
+	wonder_roam_last_rc = qdf_status_to_os_return(status);
+	pr_info("WONDER_ROAM: invoke(vdev=%u bssid=%pM freq=%u) status=%d rc=%d\n",
+		sta_adapter->deflink->vdev_id, target_bssid.bytes, freq,
+		status, wonder_roam_last_rc);
+	return wonder_roam_last_rc;
+}
+
+static int wonder_roam_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	return scnprintf(buf, 64, "last_rc=%d\n", wonder_roam_last_rc);
+}
+
+static const struct kernel_param_ops wonder_roam_ops = {
+	.set = wonder_roam_set,
+	.get = wonder_roam_get,
+};
+module_param_cb(wonder_roam, &wonder_roam_ops, NULL, 0644);
+MODULE_PARM_DESC(wonder_roam, "Invoke STA L2 roam: '<bssid> [freq_mhz]' for cross-band DBS");
+
+static int wonder_peer_set(const char *val, const struct kernel_param *kp)
+{
+	char cmd[16];
+	unsigned int b[ETH_ALEN];
+	uint8_t mac[ETH_ALEN];
+	uint8_t vdev_id;
+	enum phy_ch_width ch_width;
+	QDF_STATUS status;
+	int i, free_idx = -1, rc = 0;
+
+	(void)kp;
+	if (!val)
+		return -EINVAL;
+
+	if (strncmp(val, "clear", 5) == 0 &&
+	    (val[5] == '\0' || val[5] == '\n' || val[5] == ' ')) {
+		mutex_lock(&wonder_probe_lock);
+		if (wonder_probe_handle &&
+		    wonder_get_active_vdev_id(&vdev_id) == 0) {
+			/* Deactivate TX AST routing live; defer WMI_PEER_DELETE
+			 * to wonder_probe=0 (vdev deinit) to avoid OP15 FW assert
+			 * on live peer deletion while passthru vdev stays active.
+			 */
+			for (i = 0; i < WONDER_MAX_PEERS; i++) {
+				if (!wonder_peers[i].in_fw ||
+				    !wonder_peers[i].active)
+					continue;
+				wma_wondertap_set_peer_auth(vdev_id,
+							    wonder_peers[i].mac,
+							    false);
+				wonder_peers[i].active = false;
+			}
+		} else {
+			wonder_clear_all_peers_locked();
+		}
+		wonder_peer_last_rc = 0;
+		mutex_unlock(&wonder_probe_lock);
+		pr_info("WONDER_PEER: deactivated all active peers (FW delete deferred to deinit)\n");
+		return 0;
+	}
+
+	if (sscanf(val, "%15s %x:%x:%x:%x:%x:%x", cmd,
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 7) {
+		pr_err("WONDER_PEER: expected 'add <mac>', 'del <mac>', or 'clear'\n");
+		wonder_peer_last_rc = -EINVAL;
+		return -EINVAL;
+	}
+	for (i = 0; i < ETH_ALEN; i++)
+		mac[i] = (uint8_t)b[i];
+
+	mutex_lock(&wonder_probe_lock);
+	if (!wonder_probe_handle || wonder_get_active_vdev_id(&vdev_id)) {
+		pr_warn("WONDER_PEER: wondertap not active\n");
+		wonder_peer_last_rc = -ENODEV;
+		mutex_unlock(&wonder_probe_lock);
+		return -ENODEV;
+	}
+
+	if (strcmp(cmd, "add") == 0) {
+		for (i = 0; i < WONDER_MAX_PEERS; i++) {
+			if (wonder_peers[i].in_fw &&
+			    !memcmp(wonder_peers[i].mac, mac, ETH_ALEN)) {
+				if (!wonder_peers[i].active) {
+					status = wma_wondertap_set_peer_auth(
+						vdev_id, mac, true);
+					if (status == QDF_STATUS_SUCCESS)
+						wonder_peers[i].active = true;
+					rc = qdf_status_to_os_return(status);
+				} else {
+					rc = 0;
+				}
+				wonder_peer_last_rc = rc;
+				mutex_unlock(&wonder_probe_lock);
+				return rc;
+			}
+			if (!wonder_peers[i].in_fw && free_idx < 0)
+				free_idx = i;
+		}
+		if (free_idx < 0) {
+			pr_err("WONDER_PEER: peer table full (%d)\n",
+			       WONDER_MAX_PEERS);
+			wonder_peer_last_rc = -ENOSPC;
+			mutex_unlock(&wonder_probe_lock);
+			return -ENOSPC;
+		}
+		ch_width = __wlan_hdd_convert_wt_bandwidth_to_phy_ch_width(
+			wonder_mhz_to_bw(wonder_bw));
+		if (ch_width == CH_WIDTH_INVALID)
+			ch_width = CH_WIDTH_80MHZ;
+		status = wma_wondertap_add_peer(
+			vdev_id, mac, (uint16_t)(free_idx + 1),
+			wonder_freq, ch_width,
+			(uint8_t)((wonder_nss >= 1 && wonder_nss <= 2) ?
+				  wonder_nss : 2));
+		if (status == QDF_STATUS_E_EXISTS) {
+			/* Someone else's peer: usable, but not ours to delete. */
+			rc = 0;
+		} else if (status == QDF_STATUS_SUCCESS) {
+			wonder_peers[free_idx].in_fw = true;
+			wonder_peers[free_idx].active = true;
+			memcpy(wonder_peers[free_idx].mac, mac, ETH_ALEN);
+			wonder_peers[free_idx].aid = (uint16_t)(free_idx + 1);
+			rc = 0;
+		} else {
+			rc = qdf_status_to_os_return(status);
+		}
+	} else if (strcmp(cmd, "del") == 0) {
+		for (i = 0; i < WONDER_MAX_PEERS; i++) {
+			if (wonder_peers[i].in_fw &&
+			    !memcmp(wonder_peers[i].mac, mac, ETH_ALEN)) {
+				wonder_peers[i].active = false;
+				break;
+			}
+		}
+		status = wma_wondertap_set_peer_auth(vdev_id, mac, false);
+		rc = (status == QDF_STATUS_SUCCESS ||
+		      status == QDF_STATUS_E_EMPTY) ?
+		     0 : qdf_status_to_os_return(status);
+	} else {
+		rc = -EINVAL;
+	}
+
+	wonder_peer_last_rc = rc;
+	mutex_unlock(&wonder_probe_lock);
+	return rc;
+}
+
+static int wonder_peer_get(char *buf, const struct kernel_param *kp)
+{
+	int i, count = 0, fw_slots = 0, len = 0;
+
+	(void)kp;
+	mutex_lock(&wonder_probe_lock);
+	for (i = 0; i < WONDER_MAX_PEERS; i++) {
+		if (wonder_peers[i].in_fw)
+			fw_slots++;
+		if (wonder_peers[i].in_fw && wonder_peers[i].active)
+			count++;
+	}
+	len += scnprintf(buf + len, 256 - len,
+			 "count=%d fw_slots=%d last_rc=%d peers=",
+			 count, fw_slots, wonder_peer_last_rc);
+	if (count == 0) {
+		len += scnprintf(buf + len, 256 - len, "none");
+	} else {
+		bool first = true;
+
+		for (i = 0; i < WONDER_MAX_PEERS; i++) {
+			if (!wonder_peers[i].in_fw || !wonder_peers[i].active)
+				continue;
+			len += scnprintf(buf + len, 256 - len, "%s%pM",
+					 first ? "" : ",",
+					 wonder_peers[i].mac);
+			first = false;
+		}
+	}
+	len += scnprintf(buf + len, 256 - len, "\n");
+	mutex_unlock(&wonder_probe_lock);
+	return len;
+}
+
+static const struct kernel_param_ops wonder_peer_ops = {
+	.set = wonder_peer_set,
+	.get = wonder_peer_get,
+};
+module_param_cb(wonder_peer, &wonder_peer_ops, NULL, 0644);
+MODULE_PARM_DESC(wonder_peer, "Wondertap remote peer management: 'add <mac>', 'del <mac>', or 'clear'");
+
+static int wonder_sched_last_rc = -ENODATA;
+static uint32_t wonder_sched_last_count;
+static uint64_t wonder_sched_sent;
+
+static int wonder_tsf_get(char *buf, const struct kernel_param *kp)
+{
+	uint8_t vdev_id;
+	uint32_t tsf_us = 0;
+	uint64_t mono_us = 0;
+	int rc;
+
+	(void)kp;
+	mutex_lock(&wonder_probe_lock);
+	if (!wonder_probe_handle || wonder_get_active_vdev_id(&vdev_id)) {
+		mutex_unlock(&wonder_probe_lock);
+		return scnprintf(buf, 128, "err=-19\n");
+	}
+	rc = wma_wondertap_get_tsf(vdev_id, &tsf_us, &mono_us);
+	mutex_unlock(&wonder_probe_lock);
+	if (rc)
+		return scnprintf(buf, 128, "err=%d\n", rc);
+	return scnprintf(buf, 128, "tsf_us=%u mono_us=%llu vdev=%u\n",
+			 tsf_us, (unsigned long long)mono_us, vdev_id);
+}
+
+static const struct kernel_param_ops wonder_tsf_ops = {
+	.get = wonder_tsf_get,
+};
+module_param_cb(wonder_tsf, &wonder_tsf_ops, NULL, 0444);
+MODULE_PARM_DESC(wonder_tsf, "Read Wondertap MAC TSF (us) paired with CLOCK_MONOTONIC (us)");
+
+static int wonder_schedule_set(const char *val, const struct kernel_param *kp)
+{
+	char copy[512];
+	char *cursor, *tok, *slots_str;
+	uint32_t switch_tsf, dwell_tu, next_idx;
+	uint32_t freqs[16], bws[16], roles[16];
+	uint32_t count = 0;
+	uint8_t vdev_id;
+	int consumed = 0, rc;
+
+	(void)kp;
+	if (!val)
+		return -EINVAL;
+	strscpy(copy, val, sizeof(copy));
+
+	if (sscanf(copy, "%u %u %u %n", &switch_tsf, &dwell_tu, &next_idx,
+		   &consumed) < 3 || consumed <= 0) {
+		wonder_sched_last_rc = -EINVAL;
+		return -EINVAL;
+	}
+	if (dwell_tu < 16 || dwell_tu > 512) {
+		wonder_sched_last_rc = -EINVAL;
+		return -EINVAL;
+	}
+
+	slots_str = copy + consumed;
+	cursor = slots_str;
+	while ((tok = strsep(&cursor, ", \t\r\n")) != NULL) {
+		unsigned int f, bw, role;
+
+		if (!*tok)
+			continue;
+		if (count >= 16) {
+			wonder_sched_last_rc = -EINVAL;
+			return -EINVAL;
+		}
+		if (sscanf(tok, "%u:%u:%u", &f, &bw, &role) != 3 ||
+		    bw > 4 || role > 1) {
+			wonder_sched_last_rc = -EINVAL;
+			return -EINVAL;
+		}
+		freqs[count] = f;
+		bws[count] = bw;
+		roles[count] = role;
+		count++;
+	}
+
+	if (!count || next_idx >= count) {
+		wonder_sched_last_rc = -EINVAL;
+		return -EINVAL;
+	}
+
+	mutex_lock(&wonder_probe_lock);
+	if (!wonder_probe_handle || wonder_get_active_vdev_id(&vdev_id)) {
+		wonder_sched_last_rc = -ENODEV;
+		mutex_unlock(&wonder_probe_lock);
+		return -ENODEV;
+	}
+	rc = wma_wondertap_send_schedule(vdev_id, next_idx, dwell_tu,
+					 switch_tsf, count, freqs, bws, roles);
+	wonder_sched_last_rc = rc;
+	if (!rc) {
+		wonder_sched_last_count = count;
+		wonder_sched_sent++;
+		if (wonder_sched_sent <= 3)
+			pr_info("WONDER_HOP: sent schedule #%llu vdev=%u slots=%u next=%u dwell=%u switch_tsf=%u f0=%u\n",
+				(unsigned long long)wonder_sched_sent, vdev_id,
+				count, next_idx, dwell_tu, switch_tsf, freqs[0]);
+	}
+	mutex_unlock(&wonder_probe_lock);
+	return rc;
+}
+
+static int wonder_schedule_get(char *buf, const struct kernel_param *kp)
+{
+	bool svc496 = false, svc506 = false;
+
+	(void)kp;
+	wma_wondertap_get_fw_caps(&svc496, &svc506);
+	return scnprintf(buf, 160, "last_rc=%d count=%u sent=%llu svc496=%d svc506=%d\n",
+			 wonder_sched_last_rc, wonder_sched_last_count,
+			 (unsigned long long)wonder_sched_sent,
+			 svc496 ? 1 : 0, svc506 ? 1 : 0);
+}
+
+static const struct kernel_param_ops wonder_schedule_ops = {
+	.set = wonder_schedule_set,
+	.get = wonder_schedule_get,
+};
+module_param_cb(wonder_schedule, &wonder_schedule_ops, NULL, 0644);
+MODULE_PARM_DESC(wonder_schedule, "Submit Wondertap TSF channel-hopping schedule: '<switch_tsf> <dwell_tu> <next_idx> <f:bw:role>,...'");

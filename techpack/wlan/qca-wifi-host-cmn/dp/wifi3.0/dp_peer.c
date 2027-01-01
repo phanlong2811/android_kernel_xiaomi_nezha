@@ -3404,7 +3404,10 @@ dp_rx_peer_map_handler(struct dp_soc *soc, uint16_t peer_id,
 			peer->ast_hash = ast_hash;
 			peer->ast_idx = hw_peer_id;
 			vdev = peer->vdev;
-			/* Only check for STA Vdev and peer is not for TDLS */
+			/* Only check for STA Vdev and peer is not for TDLS,
+			 * or passthru vdev's own local self peer (never let a
+			 * remote peer overwrite vdev->bss_ast_idx).
+			 */
 			if ((wlan_op_mode_sta == vdev->opmode &&
 			     !peer->is_tdls_peer) ||
 			    (vdev->opmode == wlan_op_mode_passthru &&
@@ -3430,6 +3433,16 @@ dp_rx_peer_map_handler(struct dp_soc *soc, uint16_t peer_id,
 				dp_tx_cfg_astidx_cache_mapping_wrapper(soc,
 								       peer,
 								       vdev);
+				if (vdev->opmode == wlan_op_mode_passthru)
+					pr_info("WONDER_AST: self peer mapped vdev=%u ast=%u hash=%u\n",
+						vdev->vdev_id, hw_peer_id,
+						ast_hash);
+			} else if (vdev->opmode == wlan_op_mode_passthru) {
+				pr_info("WONDER_AST: remote peer mapped vdev=%u mac=" QDF_MAC_ADDR_FMT " peer_id=%u ast=%u hash=%u (self_ast=%u)\n",
+					vdev->vdev_id,
+					QDF_MAC_ADDR_REF(peer->mac_addr.raw),
+					peer_id, hw_peer_id, ast_hash,
+					vdev->bss_ast_idx);
 			}
 
 			/* Add ast entry incase self ast entry is

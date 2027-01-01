@@ -2181,6 +2181,7 @@ static QDF_STATUS policy_mgr_mode_specific_modification_on_pcl(
 	case PM_STA_MODE:
 	case PM_P2P_CLIENT_MODE:
 	case PM_NAN_DISC_MODE:
+	case PM_PASSTHRU_MODE:
 		status = QDF_STATUS_SUCCESS;
 		break;
 	case PM_LL_LT_SAP_MODE:
