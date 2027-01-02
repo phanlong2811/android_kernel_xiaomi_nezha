@@ -2461,6 +2461,45 @@ struct wonder_peer_entry {
 static struct wonder_peer_entry wonder_peers[WONDER_MAX_PEERS];
 static int wonder_peer_last_rc;
 
+static bool wonder_native_peer;
+module_param(wonder_native_peer, bool, 0644);
+MODULE_PARM_DESC(wonder_native_peer,
+		 "Register peers as Wonder stations with FW rate control and A-MPDU (read at init)");
+
+/* wonder_native_peer as the running session was started. */
+static bool wonder_native_session;
+
+static void wonder_fill_station(qdf_wondertap_station_info_t *info,
+				const uint8_t *mac, uint16_t aid)
+{
+	bool two_ss = wonder_nss != 1;
+	uint16_t mcs_map = two_ss ? 0xfffa : 0xfffe;
+
+	qdf_mem_zero(info, sizeof(*info));
+	info->aid = aid;
+	memcpy(info->mac, mac, ETH_ALEN);
+
+	info->capability_mask = BIT(WONDERTAP_STATION_CAP_HT);
+	info->ht_capa.cap_info = cpu_to_le16(IEEE80211_HT_CAP_LDPC_CODING |
+					     IEEE80211_HT_CAP_SGI_20 |
+					     (wonder_bw >= 40 ?
+					      IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+					      IEEE80211_HT_CAP_SGI_40 : 0));
+	info->ht_capa.ampdu_params_info = IEEE80211_HT_MAX_AMPDU_64K |
+		(IEEE80211_HT_MPDU_DENSITY_4 <<
+		 IEEE80211_HT_AMPDU_PARM_DENSITY_SHIFT);
+	info->ht_capa.mcs.rx_mask[0] = 0xff;
+	info->ht_capa.mcs.rx_mask[1] = two_ss ? 0xff : 0;
+
+	if (wonder_freq < 5000 || wonder_bw < 80)
+		return;
+	info->capability_mask |= BIT(WONDERTAP_STATION_CAP_VHT);
+	info->vht_capa.vht_cap_info = cpu_to_le32(IEEE80211_VHT_CAP_RXLDPC |
+						  IEEE80211_VHT_CAP_SHORT_GI_80);
+	info->vht_capa.supp_mcs.rx_mcs_map = cpu_to_le16(mcs_map);
+	info->vht_capa.supp_mcs.tx_mcs_map = cpu_to_le16(mcs_map);
+}
+
 static int wonder_get_active_vdev_id(uint8_t *vdev_id)
 {
 	int rc = -ENODEV;
@@ -2483,7 +2522,8 @@ static void wonder_clear_all_peers_locked(void)
 	for (i = 0; i < WONDER_MAX_PEERS; i++) {
 		if (!wonder_peers[i].in_fw)
 			continue;
-		if (has_vdev)
+		/* Interface teardown deletes native stations itself. */
+		if (has_vdev && !wonder_native_session)
 			wma_wondertap_del_peer(vdev_id, wonder_peers[i].mac);
 		qdf_mem_zero(&wonder_peers[i], sizeof(wonder_peers[i]));
 	}
@@ -2590,7 +2630,7 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 		rc = wlan_hdd_wondertap_set_freq(wonder_probe_handle, &fp);
 		pr_info("WONDER_PROBE: live set_freq(%u/%uMHz) rc=%d\n",
 			wonder_freq, wonder_bw, rc);
-		if (!rc) {
+		if (!rc && !wonder_native_session) {
 			qdf_mem_zero(&tr, sizeof(tr));
 			wonder_fill_tx_rate(&tr, bw);
 			rc = wlan_hdd_wondertap_set_fixed_tx_rate(wonder_probe_handle, &tr);
@@ -2627,6 +2667,15 @@ static int wonder_probe_set(const char *val, const struct kernel_param *kp)
 	/* Without it init refuses a channel that makes the STA MCC. */
 	ip.channel_hopping_enable = READ_ONCE(wonder_allow_mcc) &&
 				    caps.bits.channel_hopping;
+	wonder_native_session = READ_ONCE(wonder_native_peer) &&
+				caps.bits.rate_adaptation;
+	if (wonder_native_session) {
+		ip.rate_adaptation_enable = 1;
+		ip.tx_rate_mask.max_preamble = ip.tx_rate.preamble;
+		ip.tx_rate_mask.max_bw = bw;
+		ip.tx_rate_mask.max_nss = ip.tx_rate.nss;
+		ip.tx_rate_mask.max_mcs = min_t(u8, ip.tx_rate.mcs, 9);
+	}
 
 	rtnl_lock();
 	rc = wlan_hdd_wondertap_init(&wonder_probe_handle, &ip);
@@ -2833,11 +2882,21 @@ static int wonder_peer_set(const char *val, const struct kernel_param *kp)
 			wonder_mhz_to_bw(wonder_bw));
 		if (ch_width == CH_WIDTH_INVALID)
 			ch_width = CH_WIDTH_80MHZ;
-		status = wma_wondertap_add_peer(
-			vdev_id, mac, (uint16_t)(free_idx + 1),
-			wonder_freq, ch_width,
-			(uint8_t)((wonder_nss >= 1 && wonder_nss <= 2) ?
-				  wonder_nss : 2));
+		if (wonder_native_session) {
+			qdf_wondertap_station_info_t sta;
+
+			wonder_fill_station(&sta, mac, free_idx + 1);
+			rc = wlan_hdd_wondertap_set_station_info(
+				wonder_probe_handle,
+				WONDERTAP_STATION_STATE_NEW, &sta);
+			status = qdf_status_from_os_return(rc);
+		} else {
+			status = wma_wondertap_add_peer(
+				vdev_id, mac, (uint16_t)(free_idx + 1),
+				wonder_freq, ch_width,
+				(uint8_t)((wonder_nss >= 1 && wonder_nss <= 2) ?
+					  wonder_nss : 2));
+		}
 		if (status == QDF_STATUS_E_EXISTS) {
 			/* Someone else's peer: usable, but not ours to delete. */
 			rc = 0;
